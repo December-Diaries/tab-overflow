@@ -7,7 +7,6 @@ import {
   blankWindowState,
   buildTabList,
   canHostBanner,
-  canRemindOnTab,
   clampLimit,
   countedTabs,
   domainFromUrl,
@@ -20,10 +19,8 @@ import {
   normalizeMode,
   normalizeTheme,
   notificationContent,
-  notificationIdForWindow,
   ordinal,
   shouldRestartEpisode,
-  windowIdFromNotificationId,
 } from '../lib/logic.js';
 import { MODES } from '../lib/constants.js';
 
@@ -182,21 +179,6 @@ test('only http(s) pages can host the banner', () => {
   assert.equal(isRestrictedPage('chrome://newtab'), true);
 });
 
-test('reminder eligibility accepts web pages and loading web targets, not New Tab placeholders or restricted pages', () => {
-  assert.equal(canRemindOnTab({ url: 'https://example.com/a', status: 'complete' }), true);
-  assert.equal(canRemindOnTab({ url: 'https://example.com/a', status: 'loading' }), true);
-  assert.equal(canRemindOnTab({ url: '', pendingUrl: 'https://example.com/a', status: 'loading' }), true);
-  assert.equal(canRemindOnTab({ url: 'chrome://newtab/', status: 'complete' }), false);
-  assert.equal(canRemindOnTab({ url: 'chrome://newtab/', pendingUrl: '', status: 'loading' }), false);
-  assert.equal(canRemindOnTab({ url: '', pendingUrl: 'chrome://newtab/', status: 'loading' }), false);
-  assert.equal(canRemindOnTab({ url: '', pendingUrl: '', status: 'loading' }), false);
-  assert.equal(canRemindOnTab({ url: 'chrome://settings', status: 'complete' }), false);
-  assert.equal(canRemindOnTab({ url: 'edge://extensions', status: 'complete' }), false);
-  assert.equal(canRemindOnTab({ url: 'file:///tmp/a.pdf', status: 'complete' }), false);
-  assert.equal(canRemindOnTab({ url: 'about:blank', status: 'complete' }), false);
-  assert.equal(canRemindOnTab(null), false);
-});
-
 test('notification copy uses the locked wording and handles singular', () => {
   assert.deepEqual(notificationContent(10, 3), {
     title: '10 tabs open \u2014 3 over your limit',
@@ -204,14 +186,6 @@ test('notification copy uses the locked wording and handles singular', () => {
     button: 'Review tabs',
   });
   assert.equal(notificationContent(8, 1).title, '8 tabs open \u2014 1 over your limit');
-});
-
-test('notification ids round-trip window ids', () => {
-  assert.equal(notificationIdForWindow(42), 'tab-overflow:window:42');
-  assert.equal(windowIdFromNotificationId('tab-overflow:window:42'), 42);
-  assert.equal(windowIdFromNotificationId('tab-overflow:window:-5'), -5);
-  assert.equal(windowIdFromNotificationId('nope'), null);
-  assert.equal(windowIdFromNotificationId(null), null);
 });
 
 test('episode starts on crossing, updates while over, ends under the limit', () => {

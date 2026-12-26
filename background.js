@@ -18,7 +18,6 @@ import {
   blankWindowState,
   buildTabList,
   canHostBanner,
-  canRemindOnTab,
   clampLimit,
   countedTabs,
   excessCount,
@@ -26,17 +25,16 @@ import {
   nextEpisode,
   normalizeMode,
   normalizeTheme,
-  notificationContent,
-  notificationIdForWindow,
   shouldRestartEpisode,
-  windowIdFromNotificationId,
 } from './lib/logic.js';
 
-const NOTIFICATION_ICON = 'assets/icons/icon-128.png';
-const POPUP_FALLBACK_WIDTH = 424;
-const POPUP_FALLBACK_HEIGHT = 700;
-// After a hostable page reports "complete", give its content script a moment
-// to say hello before treating the page (e.g. a PDF viewer) as restricted.
+const REVIEW_WINDOW_WIDTH = 424;
+const REVIEW_WINDOW_HEIGHT = 700;
+const REMINDER_WINDOW_WIDTH = 404;
+const REMINDER_WINDOW_HEIGHT = 224;
+const REMINDER_WINDOW_PATH = 'notification/notification.html';
+// After a web page reports "complete", give its content script a moment to
+// say hello before treating the page as unable to host the banner.
 const BANNER_PROBE_DELAY_MS = 450;
 
 /** @type {{tabOpenedAt: Record<string, number>, windowStates: Record<string, any>, activeWindowId: number|null}|null} */
@@ -162,32 +160,6 @@ async function getLastFocusedNormalWindow() {
   return wins.find((win) => win.focused) || wins[0] || null;
 }
 
-function callbackCall(invoke) {
-  return new Promise((resolve, reject) => {
-    try {
-      invoke((value) => {
-        const lastError = chrome.runtime.lastError;
-        if (lastError) reject(new Error(lastError.message));
-        else resolve(value);
-      });
-    } catch (error) {
-      reject(error);
-    }
-  });
-}
-
-function notificationsCreate(id, options) {
-  return callbackCall((cb) => chrome.notifications.create(id, options, cb));
-}
-
-function notificationsUpdate(id, options) {
-  return callbackCall((cb) => chrome.notifications.update(id, options, cb));
-}
-
-function notificationsClear(id) {
-  return callbackCall((cb) => chrome.notifications.clear(id, cb));
-}
-
 function sendTabMessage(tabId, message) {
   return new Promise((resolve) => {
     if (!Number.isInteger(tabId)) {
@@ -232,84 +204,107 @@ function broadcastStateChanged(windowId = null) {
 }
 
 // ---------------------------------------------------------------------------
-// Notifications
+// Reminder windows (desktop notification card + banner fallback card)
+//
+// Native chrome.notifications depends on an OS notification service (missing
+// in WSL / minimal Linux setups), so Notification mode draws its own compact
+// desktop card in a small popup window. Banner mode uses the same mechanism as
+// a banner-styled fallback when the active page cannot host the in-page strip
+// (blank New Tab, browser-internal pages, PDF viewers, …).
 // ---------------------------------------------------------------------------
 
-async function notificationPermission() {
+async function closeWindowById(windowId) {
+  if (!Number.isInteger(windowId)) return;
   try {
-    const level = await chrome.notifications.getPermissionLevel();
-    return level === 'denied' ? 'denied' : 'granted';
+    await chrome.windows.remove(windowId);
   } catch {
-    return 'granted';
+    // already closed
   }
 }
 
-function notificationOptions(count, overCount) {
-  const content = notificationContent(count, overCount);
-  return {
-    type: 'basic',
-    iconUrl: chrome.runtime.getURL(NOTIFICATION_ICON),
-    title: content.title,
-    message: content.message,
-    buttons: [{ title: content.button }],
-    silent: true,
-    requireInteraction: true,
-    priority: 0,
-  };
+async function closeReminderWindowField(ws, field) {
+  const id = ws[field];
+  ws[field] = null;
+  ws.notifiedSignature = null;
+  await closeWindowById(id);
 }
 
-async function showOrUpdateNotification(windowId, count, overCount, ws) {
-  // If the user has turned notifications off for this extension, keep the
-  // window state honest and let callers fall back to the in-page banner.
-  if ((await notificationPermission()) === 'denied') {
-    if (ws.notificationId) {
-      await clearNotification(ws.notificationId);
-      ws.notificationId = null;
-    }
-    ws.notifiedSignature = null;
+async function closeAllReminderWindows(ws) {
+  const fallbackId = ws.fallbackWindowId;
+  const notificationId = ws.notificationWindowId;
+  ws.fallbackWindowId = null;
+  ws.notificationWindowId = null;
+  ws.notifiedSignature = null;
+  await Promise.all([closeWindowById(fallbackId), closeWindowById(notificationId)]);
+}
+
+async function reminderWindowExists(windowId) {
+  if (!Number.isInteger(windowId)) return false;
+  try {
+    await chrome.windows.get(windowId);
+    return true;
+  } catch {
     return false;
   }
-
-  const signature = `${count}:${overCount}`;
-  if (ws.notificationId && ws.notifiedSignature === signature) return true;
-
-  const id = notificationIdForWindow(windowId);
-  const options = notificationOptions(count, overCount);
-  let shown = false;
-
-  if (ws.notificationId) {
-    try {
-      shown = Boolean(await notificationsUpdate(ws.notificationId, options));
-    } catch (error) {
-      logError('notification update', error);
-    }
-  }
-  if (!shown) {
-    try {
-      await notificationsCreate(id, options);
-      shown = true;
-    } catch (error) {
-      logError('notification create', error);
-    }
-  }
-
-  if (shown) {
-    ws.notificationId = id;
-    ws.notifiedSignature = signature;
-  } else {
-    ws.notificationId = null;
-    ws.notifiedSignature = null;
-  }
-  return shown;
 }
 
-async function clearNotification(id) {
-  if (!id) return;
-  try {
-    await notificationsClear(id);
-  } catch (error) {
-    logError('notification clear', error);
+async function showOrUpdateReminderWindow({ windowId, kind, count, overCount, limit, ws }) {
+  const field = kind === 'banner' ? 'fallbackWindowId' : 'notificationWindowId';
+  const otherField = kind === 'banner' ? 'notificationWindowId' : 'fallbackWindowId';
+  const signature = `${kind}:${count}:${overCount}:${limit}`;
+
+  await closeReminderWindowField(ws, otherField);
+
+  let winId = ws[field];
+  if (winId && !(await reminderWindowExists(winId))) {
+    ws[field] = null;
+    ws.notifiedSignature = null;
+    winId = null;
   }
+  if (winId) {
+    // The page refreshes itself from STATE_CHANGED; just remember the state.
+    ws.notifiedSignature = signature;
+    return true;
+  }
+
+  const target = (await safeGetWindow(windowId)) || (await getLastFocusedNormalWindow());
+  const options = {
+    url: `${chrome.runtime.getURL(REMINDER_WINDOW_PATH)}?windowId=${windowId}&kind=${kind}`,
+    type: 'popup',
+    width: REMINDER_WINDOW_WIDTH,
+    height: REMINDER_WINDOW_HEIGHT,
+    focused: true,
+  };
+  if (
+    target &&
+    [target.left, target.top, target.width, target.height].every(Number.isFinite)
+  ) {
+    options.left = Math.round(target.left + target.width - REMINDER_WINDOW_WIDTH - 24);
+    options.top = Math.round(target.top + target.height - REMINDER_WINDOW_HEIGHT - 56);
+  }
+
+  let created = null;
+  try {
+    created = await chrome.windows.create(options);
+  } catch (error) {
+    if (options.left !== undefined || options.top !== undefined) {
+      // Some displays / headless environments reject calculated bounds.
+      // Retry with the browser's default placement.
+      delete options.left;
+      delete options.top;
+      try {
+        created = await chrome.windows.create(options);
+      } catch (retryError) {
+        logError('reminder window create', retryError);
+      }
+    } else {
+      logError('reminder window create', error);
+    }
+  }
+  winId = created && Number.isInteger(created.id) ? created.id : null;
+  ws[field] = winId;
+  ws.notifiedSignature = winId ? signature : null;
+  return Boolean(winId);
 }
 
 function cancelBannerProbe(windowId) {
@@ -332,10 +327,8 @@ function scheduleBannerProbe(windowId, tabId) {
 async function clearWindowReminder(windowId, ws) {
   cancelBannerProbe(windowId);
   await hideBannerInAllTabsOfWindow(windowId);
-  await clearNotification(ws.notificationId);
+  await closeAllReminderWindows(ws);
   ws.bannerTabId = null;
-  ws.notificationId = null;
-  ws.notifiedSignature = null;
 }
 
 async function openPopupForWindow(windowId) {
@@ -360,8 +353,8 @@ async function openPopupForWindow(windowId) {
     await chrome.windows.create({
       url: chrome.runtime.getURL(`popup/popup.html${query}`),
       type: 'popup',
-      width: POPUP_FALLBACK_WIDTH,
-      height: POPUP_FALLBACK_HEIGHT,
+      width: REVIEW_WINDOW_WIDTH,
+      height: REVIEW_WINDOW_HEIGHT,
       focused: true,
     });
     return true;
@@ -419,11 +412,7 @@ async function dropReminderReferences(ws) {
     await sendHideBanner(ws.bannerTabId);
     ws.bannerTabId = null;
   }
-  if (ws.notificationId) {
-    await clearNotification(ws.notificationId);
-    ws.notificationId = null;
-    ws.notifiedSignature = null;
-  }
+  await closeAllReminderWindows(ws);
 }
 
 async function displayReminder({
@@ -438,39 +427,17 @@ async function displayReminder({
 }) {
   const activeId = activeTab ? activeTab.id : null;
 
-  // Both reminder styles share one eligibility rule: the active tab must be a
-  // regular web page, or currently loading one. A brand-new blank New Tab
-  // (chrome://newtab, about:newtab, empty loading tab) and browser-internal
-  // pages are skipped — no desktop notification is fired in Banner mode, and
-  // Notification mode waits for the same state so both modes trigger together
-  // as soon as the new tab becomes a web page. Any previous banner on an old
-  // tab is cleared; an already-visible notification is left untouched.
-  if (!canRemindOnTab(activeTab)) {
+  if (mode === MODES.NOTIFICATION) {
     cancelBannerProbe(windowId);
     if (ws.bannerTabId) {
       await sendHideBanner(ws.bannerTabId);
       ws.bannerTabId = null;
     }
-    return;
-  }
-
-  if (mode === MODES.NOTIFICATION && (await notificationPermission()) === 'granted') {
-    cancelBannerProbe(windowId);
-    if (ws.bannerTabId) {
-      await sendHideBanner(ws.bannerTabId);
-      ws.bannerTabId = null;
+    if (await showOrUpdateReminderWindow({ windowId, kind: 'notification', count, overCount, limit, ws })) {
+      return;
     }
-    if (await showOrUpdateNotification(windowId, count, overCount, ws)) return;
-    // The browser refused to create/update the notification. Fall through
-    // to the in-page banner so the reminder is not lost.
-  }
-
-  // In-page banner path. Also used as a visible fallback when notifications
-  // are blocked by browser settings or fail to be created.
-  // Only the active page of this window carries the strip.
-  if (ws.bannerTabId && ws.bannerTabId !== activeId) {
-    await sendHideBanner(ws.bannerTabId);
-    ws.bannerTabId = null;
+    // If the notification card window could not be created, fall through to
+    // the banner path so the reminder is not lost.
   }
 
   const hostable = Boolean(activeTab && canHostBanner(activeTab.url));
@@ -478,6 +445,30 @@ async function displayReminder({
   const loadingHostable = Boolean(
     activeTab && activeTab.status === 'loading' && (hostable || canHostBanner(pendingUrl)),
   );
+
+  if (!hostable && !loadingHostable) {
+    // Blank New Tab / browser-internal page: the in-page banner cannot be
+    // injected here, so show the banner-styled fallback card right away.
+    // Banner mode still never opens the desktop notification card.
+    cancelBannerProbe(windowId);
+    if (ws.bannerTabId) {
+      await sendHideBanner(ws.bannerTabId);
+      ws.bannerTabId = null;
+    }
+    await showOrUpdateReminderWindow({ windowId, kind: 'banner', count, overCount, limit, ws });
+    return;
+  }
+
+  // The active tab is (or is loading) an ordinary web page: close any card
+  // reminder and use the real in-page banner.
+  cancelBannerProbe(windowId);
+  await closeReminderWindowField(ws, 'fallbackWindowId');
+  await closeReminderWindowField(ws, 'notificationWindowId');
+
+  if (ws.bannerTabId && ws.bannerTabId !== activeId) {
+    await sendHideBanner(ws.bannerTabId);
+    ws.bannerTabId = null;
+  }
 
   if (hostable) {
     const shown = await sendShowBanner(activeTab.id, {
@@ -489,36 +480,35 @@ async function displayReminder({
     if (shown) {
       cancelBannerProbe(windowId);
       ws.bannerTabId = activeId;
-      if (ws.notificationId) {
-        await clearNotification(ws.notificationId);
-        ws.notificationId = null;
-        ws.notifiedSignature = null;
-      }
       return;
     }
   }
 
-  // A page that is still loading gets its banner from BANNER_HELLO once the
-  // content script is ready. Banner mode never falls back to a notification.
+  // Still loading: the banner appears when BANNER_HELLO reports ready.
   if (loadingHostable) {
-    cancelBannerProbe(windowId);
-    await dropReminderReferences(ws);
+    if (ws.bannerTabId) {
+      await sendHideBanner(ws.bannerTabId);
+      ws.bannerTabId = null;
+    }
     return;
   }
 
   // Loaded http(s) page without a content script yet (first install,
   // mid-navigation). Give it one short grace period to say hello.
   if (probeTabId !== activeId) {
-    await dropReminderReferences(ws);
+    if (ws.bannerTabId) {
+      await sendHideBanner(ws.bannerTabId);
+      ws.bannerTabId = null;
+    }
     scheduleBannerProbe(windowId, activeId);
     return;
   }
 
-  // Grace period expired: this http(s) page cannot host the banner (for
-  // example a PDF viewer or a protected store page). Stay silent rather than
-  // firing a desktop notification while the user is in Banner mode.
+  // Grace period expired: this http(s) page cannot host the content script
+  // (for example a PDF viewer). Show the banner-styled fallback card instead
+  // — still no desktop notification while in Banner mode.
   cancelBannerProbe(windowId);
-  await dropReminderReferences(ws);
+  await showOrUpdateReminderWindow({ windowId, kind: 'banner', count, overCount, limit, ws });
 }
 
 /**
@@ -564,26 +554,29 @@ async function evaluateWindow(windowId, options = {}) {
   if (transition === 'ended') {
     cancelBannerProbe(windowId);
     if (prev.bannerTabId) await sendHideBanner(prev.bannerTabId);
-    if (prev.notificationId) await clearNotification(prev.notificationId);
+    await closeAllReminderWindows(prev);
     next.bannerTabId = null;
-    next.notificationId = null;
+    next.fallbackWindowId = null;
+    next.notificationWindowId = null;
     next.notifiedSignature = null;
   } else if (transition === 'none') {
     // Under the limit: make sure no stale surface lingers.
     cancelBannerProbe(windowId);
     if (prev.bannerTabId) await sendHideBanner(prev.bannerTabId);
-    if (prev.notificationId) await clearNotification(prev.notificationId);
+    await closeAllReminderWindows(prev);
     next.bannerTabId = null;
-    next.notificationId = null;
+    next.fallbackWindowId = null;
+    next.notificationWindowId = null;
     next.notifiedSignature = null;
   } else {
     // 'started' or 'updated' while over the limit.
     if (transition === 'started') {
-      if (prev.notificationId) await clearNotification(prev.notificationId);
+      await closeAllReminderWindows(prev);
       // Keep any existing banner id so displayReminder can update it in place
       // (same active tab) or hide it before showing on the active tab.
       next.bannerTabId = prev.bannerTabId || null;
-      next.notificationId = null;
+      next.fallbackWindowId = null;
+      next.notificationWindowId = null;
       next.notifiedSignature = null;
     }
     if (next.dismissed) {
@@ -612,12 +605,19 @@ async function forgetWindow(windowId) {
   cancelBannerProbe(windowId);
   const state = await loadState();
   const ws = state.windowStates[windowId];
+  let fallbackWindowId = null;
+  let notificationWindowId = null;
   if (ws) {
-    await clearNotification(ws.notificationId);
+    fallbackWindowId = ws.fallbackWindowId;
+    notificationWindowId = ws.notificationWindowId;
+    ws.fallbackWindowId = null;
+    ws.notificationWindowId = null;
+    ws.notifiedSignature = null;
     delete state.windowStates[windowId];
   }
   if (state.activeWindowId === windowId) state.activeWindowId = null;
   await persistState();
+  await Promise.all([closeWindowById(fallbackWindowId), closeWindowById(notificationWindowId)]);
 }
 
 async function evaluateWindowAndPublish(windowId, options = {}) {
@@ -674,7 +674,7 @@ async function reconcileOnStart() {
   for (const key of Object.keys(state.windowStates)) {
     if (!validWindowIds.has(Number(key))) {
       const ws = state.windowStates[key];
-      await clearNotification(ws?.notificationId);
+      if (ws) await closeAllReminderWindows(ws);
       delete state.windowStates[key];
     }
   }
@@ -689,7 +689,6 @@ async function reconcileOnStart() {
 
 async function buildSnapshot(windowId) {
   const { limit, mode, theme } = await readSettings();
-  const permission = await notificationPermission();
   const state = await loadState();
   let win = Number.isInteger(windowId) ? await safeGetWindow(windowId) : null;
   if (!win || win.type !== 'normal') {
@@ -713,7 +712,6 @@ async function buildSnapshot(windowId) {
     limit,
     mode,
     theme,
-    notificationPermission: permission,
     count,
     pinnedCount: rawTabs.length - count,
     overCount,
@@ -915,6 +913,27 @@ chrome.windows.onFocusChanged.addListener((windowId) => {
 
 chrome.windows.onRemoved.addListener((windowId) => {
   enqueue(async () => {
+    const state = await loadState();
+    let changed = false;
+    for (const [key, ws] of Object.entries(state.windowStates)) {
+      let closedReminderWindow = false;
+      if (ws.fallbackWindowId === windowId) {
+        ws.fallbackWindowId = null;
+        closedReminderWindow = true;
+      }
+      if (ws.notificationWindowId === windowId) {
+        ws.notificationWindowId = null;
+        closedReminderWindow = true;
+      }
+      if (closedReminderWindow) {
+        ws.notifiedSignature = null;
+        // The user closed the reminder card window directly: silence this episode.
+        if (ws.over) ws.dismissed = true;
+        changed = true;
+        broadcastStateChanged(Number(key));
+      }
+    }
+    if (changed) await persistState();
     await forgetWindow(windowId);
     await refreshBadge();
     broadcastStateChanged(windowId);
@@ -933,59 +952,18 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
   });
 });
 
-chrome.notifications.onClicked.addListener((notificationId) => {
-  handleNotificationActivated(notificationId);
-});
-
-chrome.notifications.onButtonClicked.addListener((notificationId, buttonIndex) => {
-  if (buttonIndex === 0) handleNotificationActivated(notificationId);
-});
-
-chrome.notifications.onClosed.addListener((notificationId, byUser) => {
-  enqueue(async () => {
-    const state = await loadState();
-    for (const [key, ws] of Object.entries(state.windowStates)) {
-      if (ws.notificationId === notificationId) {
-        ws.notificationId = null;
-        ws.notifiedSignature = null;
-        if (byUser && ws.over) ws.dismissed = true;
-        broadcastStateChanged(Number(key));
-      }
-    }
-    await persistState();
-  });
-});
-
-function handleNotificationActivated(notificationId) {
-  const targetWindowId = windowIdFromNotificationId(notificationId);
-  enqueue(async () => {
-    const state = await loadState();
-    for (const [key, ws] of Object.entries(state.windowStates)) {
-      if (ws.notificationId === notificationId) {
-        ws.notificationId = null;
-        ws.notifiedSignature = null;
-        if (ws.over) ws.dismissed = true;
-        await clearNotification(notificationId);
-        broadcastStateChanged(Number(key));
-      }
-    }
-    await persistState();
-  });
-  // Open immediately so the browser still treats this as a user gesture.
-  openPopupForWindow(targetWindowId);
-}
-
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || typeof message.type !== 'string') return false;
   const fromContentScript = Boolean(sender && sender.tab && sender.id === chrome.runtime.id);
-  // The toolbar popup has no sender.tab; the fallback review window is a
-  // popup document hosted in an extension tab, so accept that exact page too.
+  // The toolbar popup has no sender.tab; the review window and the reminder
+  // cards are popup documents hosted in extension tabs, so accept those pages.
   const popupUrl = chrome.runtime.getURL('popup/popup.html');
+  const notificationUrl = chrome.runtime.getURL(REMINDER_WINDOW_PATH);
   const fromExtensionPage = Boolean(
     sender &&
       sender.id === chrome.runtime.id &&
       typeof sender.url === 'string' &&
-      sender.url.startsWith(popupUrl),
+      (sender.url.startsWith(popupUrl) || sender.url.startsWith(notificationUrl)),
   );
 
   switch (message.type) {
@@ -1015,6 +993,34 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       if (!fromContentScript) return false;
       enqueue(async () => {
         await dismissWindowReminder(sender.tab.windowId);
+        await refreshBadge();
+      }).then(
+        () => sendResponse({ ok: true }),
+        () => sendResponse({ ok: false }),
+      );
+      return true;
+    }
+
+    case MSG.REMINDER_REVIEW: {
+      if (!fromExtensionPage) return false;
+      const targetWindowId = Number.isInteger(message.windowId) ? message.windowId : null;
+      // Open immediately so the click still counts as a user gesture.
+      if (targetWindowId !== null) openPopupForWindow(targetWindowId);
+      if (targetWindowId !== null) {
+        enqueue(async () => {
+          await dismissWindowReminder(targetWindowId);
+          await refreshBadge();
+        });
+      }
+      sendResponse({ ok: true });
+      return false;
+    }
+
+    case MSG.REMINDER_DISMISS: {
+      if (!fromExtensionPage) return false;
+      const targetWindowId = Number.isInteger(message.windowId) ? message.windowId : null;
+      enqueue(async () => {
+        if (targetWindowId !== null) await dismissWindowReminder(targetWindowId);
         await refreshBadge();
       }).then(
         () => sendResponse({ ok: true }),
@@ -1075,9 +1081,31 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
     case MSG.CLOSE_TAB: {
       if (!fromExtensionPage) return false;
+      const requestId = typeof message.requestId === 'string' ? message.requestId : null;
       enqueue(() => closeTabAndCapture(message.tabId)).then(
-        (result) => sendResponse(result),
-        (error) => sendResponse({ ok: false, error: error?.message || 'close-failed' }),
+        (result) => {
+          if (result.ok) {
+            // Broadcast success as well as replying. Closing the active tab
+            // can tear down the direct message channel on some browsers, and
+            // the broadcast still lets the popup show Undo instead of an error.
+            try {
+              chrome.runtime
+                .sendMessage({
+                  type: MSG.TAB_CLOSED,
+                  windowId: result.undo?.windowId ?? null,
+                  requestId,
+                  tabId: message.tabId,
+                  title: result.undo?.title || 'Untitled tab',
+                  undo: result.undo,
+                })
+                .catch(() => {});
+            } catch {
+              // popup not open
+            }
+          }
+          sendResponse({ ...result, requestId });
+        },
+        (error) => sendResponse({ ok: false, requestId, error: error?.message || 'close-failed' }),
       );
       return true;
     }

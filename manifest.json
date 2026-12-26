@@ -4,7 +4,7 @@
   "version": "1.0.0",
   "description": "A calm reminder when the current window has more tabs than your limit. Pinned tabs don't count.",
   "minimum_chrome_version": "116",
-  "permissions": ["tabs", "storage", "notifications"],
+  "permissions": ["tabs", "storage"],
   "background": {
     "service_worker": "background.js",
     "type": "module"

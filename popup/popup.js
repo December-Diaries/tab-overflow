@@ -40,7 +40,6 @@ const refs = {
   pinnedNote: document.getElementById('pinned-note'),
   headline: document.getElementById('headline'),
   summaryText: document.getElementById('summary-text'),
-  permissionNote: document.getElementById('permission-note'),
   limitDec: document.getElementById('limit-dec'),
   limitInc: document.getElementById('limit-inc'),
   limitValue: document.getElementById('limit-value'),
@@ -63,7 +62,7 @@ let targetWindowId = paramWindow && /^\d+$/.test(paramWindow) ? Number(paramWind
 
 /**
  * @type {null | {ok:boolean, windowId:number, limit:number, mode:string, theme:string,
- *   notificationPermission:string, pinnedCount:number, tabs:any[]}}
+ *   pinnedCount:number, tabs:any[]}}
  */
 let snapshot = null;
 let savingLimit = false;
@@ -73,11 +72,13 @@ let pendingLimit = null;
 let pendingMode = null;
 let pendingTheme = null;
 let closingIds = new Set();
+const handledCloseRequests = new Set();
 let refreshSeq = 0;
 let refreshTimer = null;
 let toastTimer = null;
 let toastUndoTarget = null;
 let undoBusy = false;
+const SNAPSHOT_CACHE_PREFIX = 'tabOverflowSnapshot:';
 
 // ---------------------------------------------------------------------------
 // Messaging
@@ -108,7 +109,6 @@ function applyTheme(theme) {
   const next = normalizeTheme(theme);
   const dark = next === THEMES.DARK;
   document.documentElement.dataset.theme = next;
-  document.documentElement.classList.remove('theme-loading');
   refs.themeLabel.textContent = dark ? 'Light' : 'Dark';
   const label = dark ? 'Switch to light mode' : 'Switch to dark mode';
   refs.themeToggle.setAttribute('aria-label', label);
@@ -136,6 +136,13 @@ async function loadInitialTheme() {
 async function initTargetWindow() {
   if (targetWindowId !== null) return;
   try {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (tab && Number.isInteger(tab.windowId)) targetWindowId = tab.windowId;
+  } catch {
+    // fall through to windows.getCurrent
+  }
+  if (targetWindowId !== null) return;
+  try {
     const win = await chrome.windows.getCurrent();
     if (win && win.type === 'normal') targetWindowId = win.id;
   } catch {
@@ -149,6 +156,42 @@ function scheduleRefresh() {
     refreshTimer = null;
     refreshSnapshot();
   }, 30);
+}
+
+function normalizeSnapshot(response) {
+  return {
+    ok: true,
+    windowId: response.windowId,
+    limit: clampLimit(response.limit),
+    mode: response.mode === MODES.NOTIFICATION ? MODES.NOTIFICATION : MODES.BANNER,
+    theme: normalizeTheme(response.theme),
+    pinnedCount: Number.isFinite(response.pinnedCount) ? response.pinnedCount : 0,
+    tabs: Array.isArray(response.tabs) ? response.tabs : [],
+  };
+}
+
+function cacheSnapshot(value) {
+  if (!value || !Number.isInteger(value.windowId)) return;
+  try {
+    window.localStorage.setItem(`${SNAPSHOT_CACHE_PREFIX}${value.windowId}`, JSON.stringify(value));
+  } catch {
+    // Cache is an optional speed-up; the worker snapshot still renders.
+  }
+}
+
+function readCachedSnapshot(windowId) {
+  if (!Number.isInteger(windowId)) return null;
+  try {
+    const raw = window.localStorage.getItem(`${SNAPSHOT_CACHE_PREFIX}${windowId}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || parsed.ok !== true || parsed.windowId !== windowId || !Array.isArray(parsed.tabs)) {
+      return null;
+    }
+    return normalizeSnapshot(parsed);
+  } catch {
+    return null;
+  }
 }
 
 async function refreshSnapshot() {
@@ -167,16 +210,8 @@ async function refreshSnapshot() {
   if (savingTheme && normalizeTheme(response.theme) !== pendingTheme) return;
 
   if (targetWindowId !== response.windowId) targetWindowId = response.windowId;
-  snapshot = {
-    ok: true,
-    windowId: response.windowId,
-    limit: response.limit,
-    mode: response.mode,
-    theme: normalizeTheme(response.theme),
-    notificationPermission: response.notificationPermission === 'denied' ? 'denied' : 'granted',
-    pinnedCount: response.pinnedCount || 0,
-    tabs: Array.isArray(response.tabs) ? response.tabs : [],
-  };
+  snapshot = normalizeSnapshot(response);
+  cacheSnapshot(snapshot);
   render();
 }
 
@@ -189,7 +224,6 @@ function derive() {
   const limit = snapshot ? snapshot.limit : 7;
   const mode = snapshot ? snapshot.mode : MODES.BANNER;
   const theme = snapshot ? snapshot.theme : DEFAULT_THEME;
-  const notificationPermission = snapshot ? snapshot.notificationPermission : 'granted';
   const pinnedCount = snapshot ? snapshot.pinnedCount : 0;
   const count = tabs.length;
   const overCount = Math.max(0, count - limit);
@@ -202,7 +236,6 @@ function derive() {
     limit,
     mode,
     theme,
-    notificationPermission,
     pinnedCount,
     overCount,
     over,
@@ -253,7 +286,7 @@ function renderSummary(view) {
 }
 
 function renderControls(view) {
-  const { limit, mode, theme, notificationPermission } = view;
+  const { limit, mode, theme } = view;
 
   applyTheme(savingTheme && pendingTheme ? pendingTheme : theme);
 
@@ -270,10 +303,6 @@ function renderControls(view) {
   }
   refs.modeBannerOpt.classList.toggle('is-active', selectedMode === MODES.BANNER);
   refs.modeNotificationOpt.classList.toggle('is-active', selectedMode === MODES.NOTIFICATION);
-
-  refs.permissionNote.hidden = !(
-    selectedMode === MODES.NOTIFICATION && notificationPermission === 'denied'
-  );
 }
 
 // ---------------------------------------------------------------------------
@@ -401,6 +430,7 @@ function renderEmpty(view) {
 
 function renderList(view) {
   if (view.tabs.length === 0) {
+    refs.tabList.replaceChildren();
     renderEmpty(view);
     return;
   }
@@ -589,37 +619,82 @@ async function toggleTheme() {
   await refreshSnapshot();
 }
 
+function rememberHandledClose(requestId) {
+  if (!requestId) return;
+  handledCloseRequests.add(requestId);
+  window.setTimeout(() => handledCloseRequests.delete(requestId), 10_000);
+}
+
+function makeCloseRequestId() {
+  try {
+    if (window.crypto && typeof window.crypto.randomUUID === 'function') {
+      return window.crypto.randomUUID();
+    }
+  } catch {
+    // fall through
+  }
+  return `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+}
+
+function applyCloseSuccess({ tabId, title, undo, requestId }) {
+  if (requestId && handledCloseRequests.has(requestId)) return;
+  if (requestId) rememberHandledClose(requestId);
+  closingIds.delete(tabId);
+
+  const label = title || undo?.title || 'Untitled tab';
+  if (undo && undo.reopenable) {
+    const undoPayload = {
+      url: undo.url,
+      title: label,
+      index: undo.index,
+      windowId: undo.windowId,
+      openedAt: Number.isFinite(undo.openedAt) ? undo.openedAt : null,
+      reopenable: true,
+    };
+    showToast({
+      message: `Closed “${label}”`,
+      undo: undoPayload,
+      duration: UNDO_WINDOW_MS,
+    });
+  } else {
+    showToast({
+      message: `Closed “${label}” — this browser page can’t be reopened.`,
+      undo: null,
+      duration: 3200,
+    });
+  }
+  announce(`Closed ${label}`);
+  refreshSnapshot();
+}
+
 async function closeTab(tab, button) {
   if (closingIds.has(tab.id)) return;
   closingIds.add(tab.id);
   button.disabled = true;
 
-  const response = await sendMessage({ type: MSG.CLOSE_TAB, tabId: tab.id });
-  closingIds.delete(tab.id);
+  const requestId = makeCloseRequestId();
+  const response = await sendMessage({ type: MSG.CLOSE_TAB, tabId: tab.id, requestId });
 
-  if (!response || !response.ok) {
-    button.disabled = false;
-    showToast({ message: 'Couldn’t close that tab. Try again.', duration: 3000 });
+  if (response && response.ok) {
+    applyCloseSuccess({
+      tabId: tab.id,
+      title: response.undo?.title || tab.title,
+      undo: response.undo,
+      requestId: response.requestId || requestId,
+    });
     return;
   }
 
-  const title = tab.title || response.undo?.title || 'Untitled tab';
-  if (response.undo && response.undo.reopenable) {
-    showToast({
-      message: `Closed “${title}”`,
-      undo: { ...response.undo, title },
-      duration: UNDO_WINDOW_MS,
-    });
-  } else {
-    showToast({
-      message: `Closed “${title}” — this browser page can’t be reopened.`,
-      undo: null,
-      duration: 3200,
-    });
-  }
-  announce(`Closed ${title}`);
-
-  await refreshSnapshot();
+  // Closing the active tab can sever the direct reply channel on some Chrome
+  // versions even though the tab was removed. The worker also broadcasts
+  // TAB_CLOSED, so give that broadcast a moment before reporting an error.
+  window.setTimeout(() => {
+    if (handledCloseRequests.has(requestId)) return;
+    closingIds.delete(tab.id);
+    button.disabled = false;
+    showToast({ message: 'Couldn’t close that tab. Try again.', duration: 3000 });
+    refreshSnapshot();
+  }, 400);
 }
 
 async function openTab(tabId) {
@@ -651,7 +726,18 @@ function bindEvents() {
   refs.toastUndo.addEventListener('click', undoLastClose);
 
   chrome.runtime.onMessage.addListener((message) => {
-    if (!message || message.type !== MSG.STATE_CHANGED) return;
+    if (!message || typeof message.type !== 'string') return;
+    if (message.type === MSG.TAB_CLOSED) {
+      if (message.windowId !== targetWindowId) return;
+      applyCloseSuccess({
+        tabId: message.tabId,
+        title: message.undo?.title || message.title,
+        undo: message.undo,
+        requestId: message.requestId,
+      });
+      return;
+    }
+    if (message.type !== MSG.STATE_CHANGED) return;
     if (
       message.windowId !== null &&
       message.windowId !== undefined &&
@@ -678,9 +764,19 @@ function bindEvents() {
 
 async function init() {
   bindEvents();
-  await loadInitialTheme();
-  await initTargetWindow();
-  await refreshSnapshot();
+  // Paint immediately from cached theme/snapshot, and start the worker request
+  // in parallel so nothing blocks the popup from appearing.
+  loadInitialTheme();
+  const targetReady = initTargetWindow();
+  refreshSnapshot();
+  targetReady.then(() => {
+    if (snapshot) return;
+    const cached = readCachedSnapshot(targetWindowId);
+    if (cached) {
+      snapshot = cached;
+      render();
+    }
+  });
   // Keep relative ages ("opened 2m ago") fresh while the popup stays open.
   window.setInterval(() => {
     if (snapshot) render();
