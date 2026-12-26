@@ -8,7 +8,6 @@ import {
   DEFAULT_THEME,
   MAX_LIMIT,
   MIN_LIMIT,
-  MODES,
   MSG,
   STORAGE_KEYS,
   THEMES,
@@ -43,9 +42,6 @@ const refs = {
   limitDec: document.getElementById('limit-dec'),
   limitInc: document.getElementById('limit-inc'),
   limitValue: document.getElementById('limit-value'),
-  modeBannerOpt: document.getElementById('mode-banner-opt'),
-  modeNotificationOpt: document.getElementById('mode-notification-opt'),
-  modeInputs: Array.from(document.querySelectorAll('input[name="reminder-mode"]')),
   tabList: document.getElementById('tab-list'),
   emptyState: document.getElementById('empty-state'),
   emptyTitle: document.getElementById('empty-title'),
@@ -61,15 +57,13 @@ const paramWindow = params.get('windowId');
 let targetWindowId = paramWindow && /^\d+$/.test(paramWindow) ? Number(paramWindow) : null;
 
 /**
- * @type {null | {ok:boolean, windowId:number, limit:number, mode:string, theme:string,
+ * @type {null | {ok:boolean, windowId:number, limit:number, theme:string,
  *   pinnedCount:number, tabs:any[]}}
  */
 let snapshot = null;
 let savingLimit = false;
-let savingMode = false;
 let savingTheme = false;
 let pendingLimit = null;
-let pendingMode = null;
 let pendingTheme = null;
 let closingIds = new Set();
 const handledCloseRequests = new Set();
@@ -140,7 +134,6 @@ function normalizeSnapshot(response) {
     ok: true,
     windowId: response.windowId,
     limit: clampLimit(response.limit),
-    mode: response.mode === MODES.NOTIFICATION ? MODES.NOTIFICATION : MODES.BANNER,
     theme: normalizeTheme(response.theme),
     pinnedCount: Number.isFinite(response.pinnedCount) ? response.pinnedCount : 0,
     tabs: Array.isArray(response.tabs) ? response.tabs : [],
@@ -159,7 +152,6 @@ async function refreshSnapshot() {
 
   // Don't let a stale in-flight snapshot undo an optimistic settings change.
   if (savingLimit && response.limit !== pendingLimit) return;
-  if (savingMode && response.mode !== pendingMode) return;
   if (savingTheme && normalizeTheme(response.theme) !== pendingTheme) return;
 
   if (targetWindowId !== response.windowId) targetWindowId = response.windowId;
@@ -174,7 +166,6 @@ async function refreshSnapshot() {
 function derive() {
   const tabs = snapshot ? snapshot.tabs : [];
   const limit = snapshot ? snapshot.limit : 7;
-  const mode = snapshot ? snapshot.mode : MODES.BANNER;
   const theme = snapshot ? snapshot.theme : DEFAULT_THEME;
   const pinnedCount = snapshot ? snapshot.pinnedCount : 0;
   const count = tabs.length;
@@ -186,7 +177,6 @@ function derive() {
     tabs: markedTabs,
     count,
     limit,
-    mode,
     theme,
     pinnedCount,
     overCount,
@@ -238,23 +228,13 @@ function renderSummary(view) {
 }
 
 function renderControls(view) {
-  const { limit, mode, theme } = view;
+  const { limit, theme } = view;
 
   applyTheme(savingTheme && pendingTheme ? pendingTheme : theme);
 
   refs.limitValue.textContent = String(limit);
   refs.limitDec.disabled = savingLimit || limit <= MIN_LIMIT;
   refs.limitInc.disabled = savingLimit || limit >= MAX_LIMIT;
-
-  let selectedMode = mode;
-  if (savingMode && pendingMode) selectedMode = pendingMode;
-
-  for (const input of refs.modeInputs) {
-    input.checked = input.value === selectedMode;
-    input.disabled = savingMode;
-  }
-  refs.modeBannerOpt.classList.toggle('is-active', selectedMode === MODES.BANNER);
-  refs.modeNotificationOpt.classList.toggle('is-active', selectedMode === MODES.NOTIFICATION);
 }
 
 // ---------------------------------------------------------------------------
@@ -420,7 +400,6 @@ function renderUnavailable() {
   snapshot = null;
   refs.limitDec.disabled = true;
   refs.limitInc.disabled = true;
-  for (const input of refs.modeInputs) input.disabled = true;
   refs.headline.textContent = 'Couldn’t read this window.';
   refs.summaryText.textContent = 'Close the popup and open Tab Overflow again.';
   refs.countChip.textContent = '—';
@@ -514,34 +493,6 @@ async function changeLimit(delta) {
     announce(`Tab limit raised to ${next}`);
   } else {
     announce(`Tab limit lowered to ${next}`);
-  }
-  await refreshSnapshot();
-}
-
-async function setMode(nextMode) {
-  if (!snapshot || savingMode) return;
-  if (nextMode !== MODES.BANNER && nextMode !== MODES.NOTIFICATION) return;
-  if (snapshot.mode === nextMode) return;
-
-  savingMode = true;
-  pendingMode = nextMode;
-  snapshot.mode = nextMode; // optimistic
-  render();
-
-  const response = await sendMessage({ type: MSG.SET_MODE, mode: nextMode });
-  savingMode = false;
-  pendingMode = null;
-
-  if (!response || !response.ok) {
-    snapshot.mode = nextMode === MODES.BANNER ? MODES.NOTIFICATION : MODES.BANNER;
-    showToast({ message: 'Couldn’t save the reminder style.', duration: 3000 });
-    render();
-  } else {
-    announce(
-      nextMode === MODES.BANNER
-        ? 'Reminders will appear in a banner on the page'
-        : 'Reminders will arrive as desktop notifications',
-    );
   }
   await refreshSnapshot();
 }
@@ -669,12 +620,6 @@ function bindEvents() {
   refs.limitDec.addEventListener('click', () => changeLimit(-1));
   refs.limitInc.addEventListener('click', () => changeLimit(1));
 
-  for (const input of refs.modeInputs) {
-    input.addEventListener('change', () => {
-      if (input.checked) setMode(input.value);
-    });
-  }
-
   refs.toastUndo.addEventListener('click', undoLastClose);
 
   chrome.runtime.onMessage.addListener((message) => {
@@ -710,7 +655,7 @@ function bindEvents() {
       }
       return;
     }
-    if (changes[STORAGE_KEYS.LIMIT] || changes[STORAGE_KEYS.MODE]) scheduleRefresh();
+    if (changes[STORAGE_KEYS.LIMIT]) scheduleRefresh();
   });
 }
 

@@ -1,14 +1,12 @@
 // Tab Overflow — MV3 service worker.
 //
 // One serial operation queue owns every read/modify/write of session state, so
-// bursty tab events cannot race each other into duplicate notifications or
+// bursty tab events cannot race each other into duplicate banners or
 // double-started episodes.
 
 import {
   DEFAULT_LIMIT,
-  DEFAULT_MODE,
   DEFAULT_THEME,
-  MODES,
   MSG,
   STORAGE_KEYS,
   THEMES,
@@ -23,15 +21,10 @@ import {
   excessCount,
   markOverLimit,
   nextEpisode,
-  normalizeMode,
   normalizeTheme,
-  notificationContent,
-  notificationIdForWindow,
   shouldRestartEpisode,
-  windowIdFromNotificationId,
 } from './lib/logic.js';
 
-const NOTIFICATION_ICON = 'assets/icons/icon-128.png';
 const POPUP_FALLBACK_WIDTH = 424;
 const POPUP_FALLBACK_HEIGHT = 700;
 // After a hostable page reports "complete", give its content script a moment
@@ -89,12 +82,10 @@ async function persistState() {
 async function readSettings() {
   const raw = await chrome.storage.sync.get({
     [STORAGE_KEYS.LIMIT]: DEFAULT_LIMIT,
-    [STORAGE_KEYS.MODE]: DEFAULT_MODE,
     [STORAGE_KEYS.THEME]: DEFAULT_THEME,
   });
   return {
     limit: clampLimit(raw[STORAGE_KEYS.LIMIT], DEFAULT_LIMIT),
-    mode: normalizeMode(raw[STORAGE_KEYS.MODE]),
     theme: normalizeTheme(raw[STORAGE_KEYS.THEME]),
   };
 }
@@ -102,18 +93,20 @@ async function readSettings() {
 async function ensureDefaultSettings() {
   const raw = await chrome.storage.sync.get([
     STORAGE_KEYS.LIMIT,
-    STORAGE_KEYS.MODE,
     STORAGE_KEYS.THEME,
   ]);
   const patch = {};
   if (!Number.isFinite(raw[STORAGE_KEYS.LIMIT])) patch[STORAGE_KEYS.LIMIT] = DEFAULT_LIMIT;
-  if (raw[STORAGE_KEYS.MODE] !== MODES.BANNER && raw[STORAGE_KEYS.MODE] !== MODES.NOTIFICATION) {
-    patch[STORAGE_KEYS.MODE] = DEFAULT_MODE;
-  }
   if (raw[STORAGE_KEYS.THEME] !== THEMES.LIGHT && raw[STORAGE_KEYS.THEME] !== THEMES.DARK) {
     patch[STORAGE_KEYS.THEME] = DEFAULT_THEME;
   }
   if (Object.keys(patch).length) await chrome.storage.sync.set(patch);
+  // Banner-only release: drop the legacy reminder-mode preference.
+  try {
+    await chrome.storage.sync.remove('mode');
+  } catch {
+    // storage may be unavailable; the key is simply ignored
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -161,32 +154,6 @@ async function getLastFocusedNormalWindow() {
   return wins.find((win) => win.focused) || wins[0] || null;
 }
 
-function callbackCall(invoke) {
-  return new Promise((resolve, reject) => {
-    try {
-      invoke((value) => {
-        const lastError = chrome.runtime.lastError;
-        if (lastError) reject(new Error(lastError.message));
-        else resolve(value);
-      });
-    } catch (error) {
-      reject(error);
-    }
-  });
-}
-
-function notificationsCreate(id, options) {
-  return callbackCall((cb) => chrome.notifications.create(id, options, cb));
-}
-
-function notificationsUpdate(id, options) {
-  return callbackCall((cb) => chrome.notifications.update(id, options, cb));
-}
-
-function notificationsClear(id) {
-  return callbackCall((cb) => chrome.notifications.clear(id, cb));
-}
-
 function sendTabMessage(tabId, message) {
   return new Promise((resolve) => {
     if (!Number.isInteger(tabId)) {
@@ -230,86 +197,6 @@ function broadcastStateChanged(windowId = null) {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Notifications
-// ---------------------------------------------------------------------------
-
-async function notificationPermission() {
-  try {
-    const level = await chrome.notifications.getPermissionLevel();
-    return level === 'denied' ? 'denied' : 'granted';
-  } catch {
-    return 'granted';
-  }
-}
-
-function notificationOptions(count, overCount) {
-  const content = notificationContent(count, overCount);
-  return {
-    type: 'basic',
-    iconUrl: chrome.runtime.getURL(NOTIFICATION_ICON),
-    title: content.title,
-    message: content.message,
-    buttons: [{ title: content.button }],
-    silent: true,
-    priority: 0,
-  };
-}
-
-async function showOrUpdateNotification(windowId, count, overCount, ws) {
-  // If the user has turned notifications off for this extension, keep the
-  // window state honest and let callers fall back to the in-page banner.
-  if ((await notificationPermission()) === 'denied') {
-    if (ws.notificationId) {
-      await clearNotification(ws.notificationId);
-      ws.notificationId = null;
-    }
-    ws.notifiedSignature = null;
-    return false;
-  }
-
-  const signature = `${count}:${overCount}`;
-  if (ws.notificationId && ws.notifiedSignature === signature) return true;
-
-  const id = notificationIdForWindow(windowId);
-  const options = notificationOptions(count, overCount);
-  let shown = false;
-
-  if (ws.notificationId) {
-    try {
-      shown = Boolean(await notificationsUpdate(ws.notificationId, options));
-    } catch (error) {
-      logError('notification update', error);
-    }
-  }
-  if (!shown) {
-    try {
-      await notificationsCreate(id, options);
-      shown = true;
-    } catch (error) {
-      logError('notification create', error);
-    }
-  }
-
-  if (shown) {
-    ws.notificationId = id;
-    ws.notifiedSignature = signature;
-  } else {
-    ws.notificationId = null;
-    ws.notifiedSignature = null;
-  }
-  return shown;
-}
-
-async function clearNotification(id) {
-  if (!id) return;
-  try {
-    await notificationsClear(id);
-  } catch (error) {
-    logError('notification clear', error);
-  }
-}
-
 function cancelBannerProbe(windowId) {
   const timer = bannerProbeTimers.get(windowId);
   if (timer !== undefined) {
@@ -330,10 +217,7 @@ function scheduleBannerProbe(windowId, tabId) {
 async function clearWindowReminder(windowId, ws) {
   cancelBannerProbe(windowId);
   await hideBannerInAllTabsOfWindow(windowId);
-  await clearNotification(ws.notificationId);
   ws.bannerTabId = null;
-  ws.notificationId = null;
-  ws.notifiedSignature = null;
 }
 
 async function openPopupForWindow(windowId) {
@@ -417,16 +301,10 @@ async function dropReminderReferences(ws) {
     await sendHideBanner(ws.bannerTabId);
     ws.bannerTabId = null;
   }
-  if (ws.notificationId) {
-    await clearNotification(ws.notificationId);
-    ws.notificationId = null;
-    ws.notifiedSignature = null;
-  }
 }
 
 async function displayReminder({
   windowId,
-  mode,
   activeTab,
   count,
   overCount,
@@ -436,23 +314,9 @@ async function displayReminder({
 }) {
   const activeId = activeTab ? activeTab.id : null;
 
-  if (mode === MODES.NOTIFICATION) {
-    cancelBannerProbe(windowId);
-    if (ws.bannerTabId) {
-      await sendHideBanner(ws.bannerTabId);
-      ws.bannerTabId = null;
-    }
-    // Native OS notification (a Windows/Edge/Chrome toast) — it does not need
-    // an injectable page, so it fires immediately even for a blank New Tab.
-    if ((await notificationPermission()) === 'granted') {
-      if (await showOrUpdateNotification(windowId, count, overCount, ws)) return;
-    }
-    // If notifications are blocked or could not be created, fall through to
-    // the in-page banner when the active page can host it.
-  }
-
-  // Banner mode: only the active web page carries the in-page strip. It never
-  // opens a notification or any other popup window.
+  // Only the active web page carries the in-page banner. Blank New Tabs and
+  // browser-internal pages stay quiet; no notification or popup window is ever
+  // opened.
   if (ws.bannerTabId && ws.bannerTabId !== activeId) {
     await sendHideBanner(ws.bannerTabId);
     ws.bannerTabId = null;
@@ -465,9 +329,6 @@ async function displayReminder({
   );
 
   if (!hostable && !loadingHostable) {
-    // Blank New Tab / browser-internal page: no banner can be injected and
-    // Banner mode must not open a separate notification window. Stay quiet
-    // until a web page is active (the badge still updates).
     cancelBannerProbe(windowId);
     if (ws.bannerTabId) {
       await sendHideBanner(ws.bannerTabId);
@@ -486,17 +347,12 @@ async function displayReminder({
     if (shown) {
       cancelBannerProbe(windowId);
       ws.bannerTabId = activeId;
-      if (ws.notificationId) {
-        await clearNotification(ws.notificationId);
-        ws.notificationId = null;
-        ws.notifiedSignature = null;
-      }
       return;
     }
   }
 
   // A page that is still loading gets its banner from BANNER_HELLO once the
-  // content script is ready. Banner mode never falls back to a notification.
+  // content script is ready.
   if (loadingHostable) {
     cancelBannerProbe(windowId);
     await dropReminderReferences(ws);
@@ -512,15 +368,14 @@ async function displayReminder({
   }
 
   // Grace period expired: this http(s) page cannot host the banner (for
-  // example a PDF viewer or a protected store page). Stay silent rather than
-  // firing a desktop notification while the user is in Banner mode.
+  // example a PDF viewer or a protected store page). Stay quiet.
   cancelBannerProbe(windowId);
   await dropReminderReferences(ws);
 }
 
 /**
  * Recompute one window's counted tabs, advance its episode, and place or
- * clear its reminder. Must be called inside the serial queue.
+ * clear its banner. Must be called inside the serial queue.
  */
 async function evaluateWindow(windowId, options = {}) {
   const probeTabId = Number.isInteger(options.probeTabId) ? options.probeTabId : null;
@@ -535,53 +390,43 @@ async function evaluateWindow(windowId, options = {}) {
     return null;
   }
 
-  const { limit, mode } = await readSettings();
+  const { limit } = await readSettings();
   const tabs = await safeQueryTabs({ windowId });
   const counted = countedTabs(tabs);
   const count = counted.length;
   const activeTab = tabs.find((tab) => tab.active) || null;
-  const prev = { ...blankWindowState(limit, mode), ...(state.windowStates[windowId] || {}) };
+  const prev = { ...blankWindowState(limit), ...(state.windowStates[windowId] || {}) };
 
-  // Changing the reminder style or lowering the limit under the current
-  // count is an explicit choice. Either one restarts the episode so the
-  // current state is reminded again in the selected style, even if the
-  // window was already over the old limit or had been dismissed.
-  const restartEpisode = shouldRestartEpisode(prev, { count, limit, mode });
+  // Lowering the limit under the current count is an explicit choice: it
+  // restarts the episode so the reminder appears again, even if the window
+  // was already over the old limit or had been dismissed.
+  const restartEpisode = shouldRestartEpisode(prev, { count, limit });
   const episodeInput = restartEpisode
-    ? { ...prev, over: false, dismissed: false, mode }
-    : { ...prev, mode };
+    ? { ...prev, over: false, dismissed: false }
+    : { ...prev };
 
   const { transition, state: episode } = nextEpisode(episodeInput, {
     count,
     limit,
     existing: episodeInput,
   });
-  const next = { ...episode, mode };
+  const next = { ...episode };
 
   if (transition === 'ended') {
     cancelBannerProbe(windowId);
     if (prev.bannerTabId) await sendHideBanner(prev.bannerTabId);
-    if (prev.notificationId) await clearNotification(prev.notificationId);
     next.bannerTabId = null;
-    next.notificationId = null;
-    next.notifiedSignature = null;
   } else if (transition === 'none') {
-    // Under the limit: make sure no stale surface lingers.
+    // Under the limit: make sure no stale banner lingers.
     cancelBannerProbe(windowId);
     if (prev.bannerTabId) await sendHideBanner(prev.bannerTabId);
-    if (prev.notificationId) await clearNotification(prev.notificationId);
     next.bannerTabId = null;
-    next.notificationId = null;
-    next.notifiedSignature = null;
   } else {
     // 'started' or 'updated' while over the limit.
     if (transition === 'started') {
-      if (prev.notificationId) await clearNotification(prev.notificationId);
       // Keep any existing banner id so displayReminder can update it in place
       // (same active tab) or hide it before showing on the active tab.
       next.bannerTabId = prev.bannerTabId || null;
-      next.notificationId = null;
-      next.notifiedSignature = null;
     }
     if (next.dismissed) {
       cancelBannerProbe(windowId);
@@ -589,7 +434,6 @@ async function evaluateWindow(windowId, options = {}) {
     } else {
       await displayReminder({
         windowId,
-        mode,
         activeTab,
         count,
         overCount: excessCount(count, limit),
@@ -610,7 +454,6 @@ async function forgetWindow(windowId) {
   const state = await loadState();
   const ws = state.windowStates[windowId];
   if (ws) {
-    await clearNotification(ws.notificationId);
     delete state.windowStates[windowId];
   }
   if (state.activeWindowId === windowId) state.activeWindowId = null;
@@ -670,8 +513,6 @@ async function reconcileOnStart() {
   const validWindowIds = new Set(wins.map((win) => win.id));
   for (const key of Object.keys(state.windowStates)) {
     if (!validWindowIds.has(Number(key))) {
-      const ws = state.windowStates[key];
-      await clearNotification(ws?.notificationId);
       delete state.windowStates[key];
     }
   }
@@ -685,8 +526,7 @@ async function reconcileOnStart() {
 // ---------------------------------------------------------------------------
 
 async function buildSnapshot(windowId) {
-  const { limit, mode, theme } = await readSettings();
-  const permission = await notificationPermission();
+  const { limit, theme } = await readSettings();
   const state = await loadState();
   let win = Number.isInteger(windowId) ? await safeGetWindow(windowId) : null;
   if (!win || win.type !== 'normal') {
@@ -702,15 +542,13 @@ async function buildSnapshot(windowId) {
   const count = counted.length;
   const overCount = excessCount(count, limit);
   const tabs = markOverLimit(buildTabList(rawTabs, state.tabOpenedAt, Date.now()), limit);
-  const ws = state.windowStates[win.id] || blankWindowState(limit, mode);
+  const ws = state.windowStates[win.id] || blankWindowState(limit);
 
   return {
     ok: true,
     windowId: win.id,
     limit,
-    mode,
     theme,
-    notificationPermission: permission,
     count,
     pinnedCount: rawTabs.length - count,
     overCount,
@@ -920,57 +758,15 @@ chrome.windows.onRemoved.addListener((windowId) => {
 
 chrome.storage.onChanged.addListener((changes, areaName) => {
   if (areaName !== 'sync') return;
-  if (!changes[STORAGE_KEYS.LIMIT] && !changes[STORAGE_KEYS.MODE]) return;
+  if (!changes[STORAGE_KEYS.LIMIT]) return;
 
   enqueue(async () => {
-    // Lowering the limit under the current count or switching reminder style
-    // restarts an active episode, so every window is re-evaluated here.
+    // Lowering the limit under the current count restarts an active episode,
+    // so every window is re-evaluated here.
     await evaluateAllWindows();
     broadcastStateChanged(null);
   });
 });
-
-chrome.notifications.onClicked.addListener((notificationId) => {
-  handleNotificationActivated(notificationId);
-});
-
-chrome.notifications.onButtonClicked.addListener((notificationId, buttonIndex) => {
-  if (buttonIndex === 0) handleNotificationActivated(notificationId);
-});
-
-chrome.notifications.onClosed.addListener((notificationId, byUser) => {
-  enqueue(async () => {
-    const state = await loadState();
-    for (const [key, ws] of Object.entries(state.windowStates)) {
-      if (ws.notificationId === notificationId) {
-        ws.notificationId = null;
-        ws.notifiedSignature = null;
-        if (byUser && ws.over) ws.dismissed = true;
-        broadcastStateChanged(Number(key));
-      }
-    }
-    await persistState();
-  });
-});
-
-function handleNotificationActivated(notificationId) {
-  const targetWindowId = windowIdFromNotificationId(notificationId);
-  enqueue(async () => {
-    const state = await loadState();
-    for (const [key, ws] of Object.entries(state.windowStates)) {
-      if (ws.notificationId === notificationId) {
-        ws.notificationId = null;
-        ws.notifiedSignature = null;
-        if (ws.over) ws.dismissed = true;
-        await clearNotification(notificationId);
-        broadcastStateChanged(Number(key));
-      }
-    }
-    await persistState();
-  });
-  // Open immediately so the browser still treats this as a user gesture.
-  openPopupForWindow(targetWindowId);
-}
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || typeof message.type !== 'string') return false;
@@ -1039,19 +835,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
       chrome.storage.sync.set({ [STORAGE_KEYS.LIMIT]: nextLimit }).then(
         () => sendResponse({ ok: true, limit: nextLimit }),
-        (error) => sendResponse({ ok: false, error: error?.message || 'save-failed' }),
-      );
-      return true;
-    }
-
-    case MSG.SET_MODE: {
-      if (!fromExtensionPage) return false;
-      if (message.mode !== MODES.BANNER && message.mode !== MODES.NOTIFICATION) {
-        sendResponse({ ok: false, error: 'invalid-mode' });
-        return false;
-      }
-      chrome.storage.sync.set({ [STORAGE_KEYS.MODE]: message.mode }).then(
-        () => sendResponse({ ok: true, mode: message.mode }),
         (error) => sendResponse({ ok: false, error: error?.message || 'save-failed' }),
       );
       return true;

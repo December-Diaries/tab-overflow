@@ -16,15 +16,10 @@ import {
   isRestrictedPage,
   markOverLimit,
   nextEpisode,
-  normalizeMode,
   normalizeTheme,
-  notificationContent,
-  notificationIdForWindow,
   ordinal,
   shouldRestartEpisode,
-  windowIdFromNotificationId,
 } from '../lib/logic.js';
-import { MODES } from '../lib/constants.js';
 
 const tab = (id, extra = {}) => ({
   id,
@@ -47,13 +42,6 @@ test('clampLimit keeps limits inside 1..99 and falls back for junk', () => {
   assert.equal(clampLimit(undefined), 7);
   assert.equal(clampLimit(3.9), 3);
   assert.equal(clampLimit(null), 7);
-});
-
-test('normalizeMode only accepts banner or notification', () => {
-  assert.equal(normalizeMode('banner'), MODES.BANNER);
-  assert.equal(normalizeMode('notification'), MODES.NOTIFICATION);
-  assert.equal(normalizeMode('email'), MODES.BANNER);
-  assert.equal(normalizeMode(undefined), MODES.BANNER);
 });
 
 test('normalizeTheme only accepts light or dark', () => {
@@ -181,23 +169,6 @@ test('only http(s) pages can host the banner', () => {
   assert.equal(isRestrictedPage('chrome://newtab'), true);
 });
 
-test('notification copy uses the locked wording and handles singular', () => {
-  assert.deepEqual(notificationContent(10, 3), {
-    title: '10 tabs open \u2014 3 over your limit',
-    message: 'Oldest first. Close what you don\u2019t need, one at a time.',
-    button: 'Review tabs',
-  });
-  assert.equal(notificationContent(8, 1).title, '8 tabs open \u2014 1 over your limit');
-});
-
-test('notification ids round-trip window ids', () => {
-  assert.equal(notificationIdForWindow(42), 'tab-overflow:window:42');
-  assert.equal(windowIdFromNotificationId('tab-overflow:window:42'), 42);
-  assert.equal(windowIdFromNotificationId('tab-overflow:window:-5'), -5);
-  assert.equal(windowIdFromNotificationId('nope'), null);
-  assert.equal(windowIdFromNotificationId(null), null);
-});
-
 test('episode starts on crossing, updates while over, ends under the limit', () => {
   const first = nextEpisode({ over: false, dismissed: false }, { count: 8, limit: 7 });
   assert.equal(first.transition, 'started');
@@ -254,29 +225,26 @@ test('lowering the limit under the current count starts an episode; raising ends
   assert.equal(raised.state.over, false);
 });
 
-test('switching mode or lowering the limit restarts an active, unended episode', () => {
+test('lowering the limit restarts an active, un-dismissed episode; raising does not', () => {
   const over = nextEpisode({ over: false, dismissed: false }, { count: 10, limit: 7 }).state;
-  const dismissed = { ...over, dismissed: true, mode: MODES.BANNER, limit: 7 };
+  const dismissed = { ...over, dismissed: true, limit: 7 };
 
-  // Switching reminder style mid-episode starts a fresh, un-dismissed episode.
-  assert.equal(shouldRestartEpisode(dismissed, { count: 10, limit: 7, mode: MODES.NOTIFICATION }), true);
-  assert.equal(shouldRestartEpisode(dismissed, { count: 10, limit: 7, mode: MODES.BANNER }), false);
-  // Lowering the limit under the count does as well.
-  assert.equal(shouldRestartEpisode(dismissed, { count: 10, limit: 6, mode: MODES.BANNER }), true);
+  // Lowering the limit under the count starts a fresh, un-dismissed episode.
+  assert.equal(shouldRestartEpisode(dismissed, { count: 10, limit: 6 }), true);
   // Raising the limit, being under the limit, or not being in an episode does not.
-  assert.equal(shouldRestartEpisode(dismissed, { count: 10, limit: 8, mode: MODES.BANNER }), false);
-  assert.equal(shouldRestartEpisode(dismissed, { count: 5, limit: 6, mode: MODES.NOTIFICATION }), false);
-  assert.equal(shouldRestartEpisode({ over: false, mode: MODES.BANNER, limit: 7 }, { count: 8, limit: 7, mode: MODES.NOTIFICATION }), false);
+  assert.equal(shouldRestartEpisode(dismissed, { count: 10, limit: 8 }), false);
+  assert.equal(shouldRestartEpisode(dismissed, { count: 5, limit: 6 }), false);
+  assert.equal(shouldRestartEpisode({ over: false, limit: 7 }, { count: 8, limit: 7 }), false);
 
   // Feeding a restarted episode through nextEpisode yields 'started' with dismissal cleared.
   const restarted = nextEpisode(
-    { ...dismissed, over: false, dismissed: false, mode: MODES.NOTIFICATION },
-    { count: 10, limit: 7, existing: { ...dismissed, mode: MODES.NOTIFICATION } },
+    { ...dismissed, over: false, dismissed: false },
+    { count: 10, limit: 6, existing: { ...dismissed, limit: 6 } },
   );
   assert.equal(restarted.transition, 'started');
   assert.equal(restarted.state.over, true);
   assert.equal(restarted.state.dismissed, false);
-  assert.equal(restarted.state.mode, MODES.NOTIFICATION);
+  assert.equal(restarted.state.limit, 6);
 });
 
 test('ordinal formats edge cases', () => {

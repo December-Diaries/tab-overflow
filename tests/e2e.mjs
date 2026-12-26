@@ -5,7 +5,7 @@
 //
 // The test starts a local fixture server, maps *.test hosts to it, loads the
 // extension into a persistent context, and drives real tabs, the service
-// worker, banners, notifications, and the popup document.
+// worker, banners, and the popup document.
 
 import assert from 'node:assert/strict';
 import http from 'node:http';
@@ -39,8 +39,6 @@ const TITLES = {
   'xi.test/': 'Xi stationery list',
   'strict.test/': 'Strict CSP page',
 };
-
-const NOTIFICATION_BODY = 'Oldest first. Close what you don\u2019t need, one at a time.';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -144,37 +142,14 @@ const launchOptions = {
 
 async function installSpies() {
   await sw.evaluate(() => {
-    globalThis.__toNotifLog = [];
-    const n = chrome.notifications;
-    const origCreate = n.create.bind(n);
-    const origUpdate = n.update.bind(n);
-    const origClear = n.clear.bind(n);
-    globalThis.__origGetPermissionLevel = n.getPermissionLevel.bind(n);
-    n.create = (id, options, callback) => {
-      globalThis.__toNotifLog.push({ op: 'create', id, options: JSON.parse(JSON.stringify(options)) });
-      return origCreate(id, options, callback);
-    };
-    n.update = (id, options, callback) => {
-      globalThis.__toNotifLog.push({ op: 'update', id, options: JSON.parse(JSON.stringify(options)) });
-      return origUpdate(id, options, callback);
-    };
-    n.clear = (id, callback) => {
-      globalThis.__toNotifLog.push({ op: 'clear', id });
-      return origClear(id, callback);
-    };
-    // Force the deterministic fallback window for review/notification clicks;
-    // real action popups are not visible to Playwright.
+    // Force the deterministic fallback review window for Review clicks; real
+    // action popups are not visible to Playwright.
     chrome.action.openPopup = undefined;
   });
 }
 
 const syncSettings = () => sw.evaluate(() => chrome.storage.sync.get(null));
 const sessionState = () => sw.evaluate(() => chrome.storage.session.get(null));
-const notifLog = () => sw.evaluate(() => (globalThis.__toNotifLog || []).slice());
-const clearNotifLog = () =>
-  sw.evaluate(() => {
-    globalThis.__toNotifLog = [];
-  });
 const getWindowStates = async () => (await sessionState()).windowStates || {};
 const getWindowState = async () => (await getWindowStates())[String(windowId)] || null;
 const getOpenedAt = async () => (await sessionState()).tabOpenedAt || {};
@@ -286,7 +261,6 @@ async function popupState(popup) {
       over: row.classList.contains('is-over') && Boolean(row.querySelector('.over-tag')),
       active: row.classList.contains('is-active'),
     }));
-    const input = document.querySelector('input[name="reminder-mode"]:checked');
     return {
       rows,
       count: rows.length,
@@ -297,9 +271,6 @@ async function popupState(popup) {
       summary: document.querySelector('#summary-text')?.textContent,
       pinnedNote: document.querySelector('#pinned-note')?.textContent,
       limit: document.querySelector('#limit-value')?.textContent,
-      mode: input?.value || '',
-      bannerActive: document.querySelector('#mode-banner-opt')?.classList.contains('is-active'),
-      notificationActive: document.querySelector('#mode-notification-opt')?.classList.contains('is-active'),
       emptyShown: document.querySelector('#empty-state')?.hidden === false,
       listShown: document.querySelector('#tab-list')?.hidden === false,
       toastHidden: document.querySelector('#toast')?.hidden !== false,
@@ -382,8 +353,8 @@ try {
 
   console.log('\nTab Overflow end-to-end');
 
-  await step('fresh install seeds default limit 7, banner mode, and light theme', async () => {
-    assert.deepEqual(await syncSettings(), { limit: 7, mode: 'banner', theme: 'light' });
+  await step('fresh install seeds default limit 7 and light theme', async () => {
+    assert.deepEqual(await syncSettings(), { limit: 7, theme: 'light' });
     const initialBadge = await badge();
     assert.equal(initialBadge.text, '1', 'the initial blank tab is counted and calm');
     assert.deepEqual(initialBadge.background, [17, 17, 17, 255]);
@@ -423,12 +394,6 @@ try {
     const calm = await badge();
     assert.deepEqual(calm.background, [17, 17, 17, 255], 'calm badge should be black');
     assert.equal((await bannerInfo(pages.eta)).present, false);
-    const calmLog = await notifLog();
-    assert.equal(
-      calmLog.filter((entry) => entry.op !== 'clear').length,
-      0,
-      `calm tabs should not create notifications: ${JSON.stringify(calmLog)}`,
-    );
     assert.equal((await getWindowState()).over, false);
   });
 
@@ -465,12 +430,10 @@ try {
     const ws = await getWindowState();
     assert.equal(ws.over, true);
     assert.equal(ws.dismissed, false);
-    assert.equal(ws.mode, 'banner');
     assert.equal(ws.overCount, 1);
 
     await sleep(700); // longer than the banner probe grace period
-    const log = await notifLog();
-    assert.equal(log.filter((entry) => entry.op !== 'clear').length, 0, 'banner mode should not fire notifications');
+    assert.equal((await bannerInfo(pages.theta)).present, true, 'banner stays visible on the active web page');
   });
 
   await step('banner fonts actually load from the extension', async () => {
@@ -514,7 +477,6 @@ try {
     assert.equal((await bannerInfo(pages.iota)).present, false, 'dismissal persists while still over');
     assert.equal((await getWindowState()).dismissed, true);
     assert.equal((await getWindowState()).over, true);
-    assert.equal((await notifLog()).length, 0);
 
     await pages.iota.close();
     await sleep(200);
@@ -528,7 +490,6 @@ try {
     assert.equal(calm.text, '7');
     assert.deepEqual(calm.background, [17, 17, 17, 255]);
     assert.equal((await getWindowState()).dismissed, false);
-    assert.equal((await notifLog()).length, 0);
   });
 
   await step('next crossing starts a fresh episode with the banner again', async () => {
@@ -545,7 +506,6 @@ try {
     const state = await waitFor('review popup', () => popupState(popup), (s) => s.count === 8 && s.appOver === 'true');
     assert.match(popup.url(), new RegExp(`\\?windowId=${windowId}$`));
     assert.equal(state.rows[state.rows.length - 1].active, true, 'review popup targets the window that showed the banner');
-    assert.equal(state.mode, 'banner');
     assert.equal(state.rows.filter((row) => row.over).length, 1);
     await closePopup(popup);
     popup = null;
@@ -581,8 +541,6 @@ try {
     assert.equal(state.headline, 'A little crowded in here.');
     assert.equal(state.summary, '1 tab over your limit. Oldest first — close one by one.');
     assert.equal(state.limit, '7');
-    assert.equal(state.mode, 'banner');
-    assert.equal(state.bannerActive, true);
     assert.equal(state.pinnedNote, 'Pinned tabs ignored');
     assert.equal(await popup.evaluate(() => document.body.offsetWidth), 400);
     assert.equal(await popup.evaluate(() => document.body.offsetHeight), 600);
@@ -665,7 +623,6 @@ try {
     assert.equal(state.headline, 'Room to breathe.');
     assert.equal(state.chip, '7');
     assert.equal(state.chipOver, 'false');
-    assert.equal(state.bannerActive, true);
     const calm = await badge();
     assert.equal(calm.text, '7');
     assert.deepEqual(calm.background, [17, 17, 17, 255]);
@@ -807,7 +764,7 @@ try {
     popup = null;
   });
 
-  // ---- Phase C: limit stepper, episode reset, mode switching ---------------
+  // ---- Phase C: limit stepper and episode resets ---------------------------
 
   await step('lowering the limit under the count restarts a dismissed episode immediately', async () => {
     pages.theta3 = await openTab('theta.test', '/again');
@@ -857,137 +814,28 @@ try {
     assert.deepEqual((await badge()).background, [196, 198, 204, 255]);
   });
 
-  await step('switching to Notification mid-episode immediately replaces the banner with the notification', async () => {
-    await waitBanner(pages.theta3, (b) => b.present);
-    await clearNotifLog();
-    await popup.locator('#mode-notification-opt .seg-face').click();
-    await waitFor('mode notification saved', syncSettings, (s) => s.mode === 'notification');
+  await closePopup(popup);
+  popup = null;
 
-    const expectedId = `tab-overflow:window:${windowId}`;
-    const log = await waitFor('notification create', notifLog, (entries) => entries.some((entry) => entry.op === 'create' && entry.id === expectedId));
-    const created = log.find((entry) => entry.op === 'create' && entry.id === expectedId);
-    assert.equal(created.options.type, 'basic');
-    assert.equal(created.options.iconUrl, `chrome-extension://${extId}/assets/icons/icon-128.png`);
-    assert.equal(created.options.title, '8 tabs open \u2014 1 over your limit');
-    assert.equal(created.options.message, NOTIFICATION_BODY);
-    assert.deepEqual(created.options.buttons, [{ title: 'Review tabs' }]);
-    assert.equal(created.options.silent, true);
-
-    const ws = await waitFor(
-      'notification episode',
-      getWindowState,
-      (state) => state?.mode === 'notification' && state?.over === true && state?.notificationId === expectedId,
-    );
-    assert.equal(ws.dismissed, false);
-    assert.equal(ws.notifiedSignature, '8:1');
-    assert.equal(ws.bannerTabId, null);
-    await waitBanner(pages.theta3, (b) => !b.present, 'banner to clear on mode switch');
-    await waitFor('popup reflects notification mode', () => popupState(popup), (s) => s.mode === 'notification' && s.notificationActive === true && s.bannerActive === false);
-    assert.equal((await badge()).text, '8');
-    assert.deepEqual((await badge()).background, [196, 198, 204, 255]);
-    await closePopup(popup);
-    popup = null;
-  });
-
-  await step('notification updates in place when another tab opens', async () => {
-    pages.kappa = await openTab('kappa.test');
-    const expectedId = `tab-overflow:window:${windowId}`;
-    const log = await waitFor('notification update', notifLog, (entries) => entries.some((entry) => entry.op === 'update' && entry.id === expectedId && entry.options.title === '9 tabs open \u2014 2 over your limit'));
-    const updates = log.filter((entry) => entry.op === 'update' && entry.id === expectedId);
-    assert.ok(updates.length >= 1);
-    const last = updates.at(-1).options;
-    assert.equal(last.message, NOTIFICATION_BODY);
-    assert.deepEqual(last.buttons, [{ title: 'Review tabs' }]);
-    assert.equal(last.silent, true);
-    const ws = await waitFor('updated notification state', getWindowState, (state) => state?.notifiedSignature === '9:2' && state?.over === true && state?.dismissed === false);
-    assert.equal(ws.notificationId, expectedId);
-    assert.equal(await bannerInfo(pages.kappa).then((b) => b.present), false);
-    assert.equal((await badge()).text, '9');
-  });
-
-  await step('clicking the notification opens the popup for that window and dismisses the episode', async () => {
-    const id = `tab-overflow:window:${windowId}`;
-    await clearNotifLog();
-    popup = await openPopup(() => sw.evaluate((notificationId) => chrome.notifications.onClicked.dispatch(notificationId), id));
-    await waitFor('popup from notification', () => popupState(popup), (s) => s.count === 9 && s.appOver === 'true');
-    assert.match(popup.url(), new RegExp(`popup/popup\\.html\\?windowId=${windowId}$`));
-    const state = await popupState(popup);
-    assert.equal(state.rows.filter((row) => row.over).length, 2);
-    assert.equal(state.mode, 'notification');
-    await waitFor('notification click silences episode', getWindowState, (ws) => ws?.dismissed === true && ws?.notificationId === null);
-    const log = await notifLog();
-    assert.ok(log.some((entry) => entry.op === 'clear' && entry.id === id), 'notification should be cleared');
-    await closePopup(popup);
-    popup = null;
-  });
-
-  await step('clicking the notification button also opens the popup', async () => {
-    await closeTabByTitle('Kappa reading queue');
+  await step('closing the over-limit tab ends the episode; a new web tab starts a fresh banner', async () => {
     await closeTabByTitle('Theta launch checklist (again)');
-    await waitFor('back under limit', getWindowState, (ws) => ws?.over === false);
-    pages.mu = await openTab('mu.test');
-    const id = `tab-overflow:window:${windowId}`;
-    await waitFor('mu notification', getWindowState, (ws) => ws?.notificationId === id && ws?.notifiedSignature === '8:1');
-    await clearNotifLog();
-    popup = await openPopup(() => sw.evaluate((notificationId) => chrome.notifications.onButtonClicked.dispatch(notificationId, 0), id));
-    await waitFor('popup from notification button', () => popupState(popup), (s) => s.count === 8 && s.appOver === 'true');
-    await waitFor('notification button silences episode', getWindowState, (ws) => ws?.dismissed === true);
-    const log = await notifLog();
-    assert.ok(log.some((entry) => entry.op === 'clear' && entry.id === id));
-    await closePopup(popup);
-    popup = null;
-  });
+    await waitFor('episode ends at 7/7', getWindowState, (ws) => ws?.over === false && ws?.bannerTabId === null);
+    assert.equal((await badge()).text, '7');
+    assert.deepEqual((await badge()).background, [17, 17, 17, 255]);
 
-  await step('switching back to Banner mid-episode clears the notification and shows the banner immediately', async () => {
-    await closeTabByTitle('Mu interview prep');
-    await waitFor('under limit before Nu', getWindowState, (ws) => ws?.over === false);
-    pages.nu = await openTab('nu.test');
-    const nuTab = await tabByTitle('Nu garden planner');
-    assert.ok(nuTab);
-    const id = `tab-overflow:window:${windowId}`;
-    await waitFor('nu notification active', getWindowState, (ws) => ws?.notificationId === id && ws?.mode === 'notification' && ws?.over === true);
-    popup = await openPopup();
-    await waitFor('popup notification mode', () => popupState(popup), (s) => s.mode === 'notification' && s.count === 8);
-    await clearNotifLog();
-    await popup.locator('#mode-banner-opt .seg-face').click();
-    await waitFor('mode banner saved', syncSettings, (s) => s.mode === 'banner');
-    await waitFor(
-      'banner episode after mode switch',
-      getWindowState,
-      (ws) => ws?.mode === 'banner' && ws?.dismissed === false && ws?.notificationId === null && ws?.bannerTabId === nuTab.id && ws?.over === true,
-    );
-    const info = await waitBanner(pages.nu, (b) => b.present && b.count === '8' && b.over === '1' && b.limit === '7');
-    assert.equal(info.title, 'A little crowded in here.');
-    const modeLog = await notifLog();
-    assert.ok(modeLog.some((entry) => entry.op === 'clear' && entry.id === id), 'old notification should be cleared');
-    const afterSwitch = await popupState(popup);
-    assert.equal(afterSwitch.mode, 'banner');
-    assert.equal(afterSwitch.bannerActive, true);
-    assert.equal(afterSwitch.summary, '1 tab over your limit. Oldest first — close one by one.');
-    await closePopup(popup);
-    popup = null;
-  });
-
-  await step('next episode after switching back to Banner shows the banner again', async () => {
-    await closeTabByTitle('Nu garden planner');
-    await waitFor('under limit before Xi', getWindowState, (ws) => ws?.over === false);
-    await clearNotifLog();
     pages.xi = await openTab('xi.test');
     const info = await waitBanner(pages.xi, (b) => b.present && b.count === '8' && b.over === '1' && b.limit === '7');
     assert.equal(info.title, 'A little crowded in here.');
     const ws = await getWindowState();
     assert.equal(ws.over, true);
     assert.equal(ws.dismissed, false);
-    assert.equal(ws.mode, 'banner');
-    assert.equal((await notifLog()).filter((entry) => entry.op === 'create' || entry.op === 'update').length, 0);
     assert.deepEqual((await badge()).background, [196, 198, 204, 255]);
   });
 
-  // ---- Phase D: restricted pages never trigger notifications in Banner mode
+  // ---- Phase D: restricted pages and blank New Tabs in Banner mode
 
   await step('restricted pages stay quiet in Banner mode and show the banner again on a web page', async () => {
     const xiTab = await tabByTitle('Xi stationery list');
-    await clearNotifLog();
 
     const restricted = await sw.evaluate(async () => {
       const tab = await chrome.tabs.create({ url: 'chrome://newtab/', active: true });
@@ -998,31 +846,21 @@ try {
     await waitFor(
       'restricted tab state',
       getWindowState,
-      (ws) => ws?.over === true && ws?.bannerTabId === null && ws?.notificationId === null,
+      (ws) => ws?.over === true && ws?.bannerTabId === null,
     );
     await waitFor('badge 9 on restricted tab', badge, (b) => b.text === '9');
     await sleep(600); // longer than the banner probe grace period
-    assert.equal(
-      (await notifLog()).filter((entry) => entry.op === 'create' || entry.op === 'update').length,
-      0,
-      'Banner mode must never fire a notification on a restricted page',
-    );
     assert.equal(await bannerInfo(pages.xi).then((b) => b.present), false, 'banner hides while on a restricted page');
     assert.equal(await bannerVisibleOnAnyPage().then((found) => found.length), 0, 'no banner can render on a restricted page');
 
-    // Switch back to the ordinary web page: the banner returns, still with no notification.
+    // Switch back to the ordinary web page: the banner returns.
     await sw.evaluate(async (tabId) => {
       const tab = await chrome.tabs.get(tabId);
       await chrome.tabs.update(tabId, { active: true });
       await chrome.windows.update(tab.windowId, { focused: true });
     }, xiTab.id);
     await waitBanner(pages.xi, (b) => b.present && b.count === '9' && b.over === '2');
-    await waitFor('banner on web tab', getWindowState, (ws) => ws?.bannerTabId === xiTab.id && ws?.notificationId === null);
-    assert.equal(
-      (await notifLog()).filter((entry) => entry.op === 'create' || entry.op === 'update').length,
-      0,
-      'returning to a web page must not create a notification in Banner mode',
-    );
+    await waitFor('banner on web tab', getWindowState, (ws) => ws?.bannerTabId === xiTab.id);
 
     // Clean up the restricted tab.
     await sw.evaluate((id) => chrome.tabs.remove(id), restricted.id);
@@ -1032,12 +870,9 @@ try {
     assert.equal(info.limit, '7');
   });
 
-  // ---- Phase E: new-tab consistency across both reminder modes ------------
-
   await step('a blank New Tab in Banner mode waits silently, then shows the banner once it becomes a web page', async () => {
     const xiTab = await tabByTitle('Xi stationery list');
     assert.ok(xiTab);
-    await clearNotifLog();
 
     const blank = await sw.evaluate(async () => {
       const tab = await chrome.tabs.create({ url: 'chrome://newtab/', active: true });
@@ -1047,15 +882,10 @@ try {
     await waitFor(
       'blank New Tab episode state',
       getWindowState,
-      (ws) => ws?.over === true && ws?.bannerTabId === null && ws?.notificationId === null,
+      (ws) => ws?.over === true && ws?.bannerTabId === null,
     );
     await waitFor('badge 9 on blank New Tab', badge, (b) => b.text === '9');
     await sleep(600); // past the content-script probe grace period
-    assert.equal(
-      (await notifLog()).filter((entry) => entry.op === 'create' || entry.op === 'update').length,
-      0,
-      'opening a blank New Tab in Banner mode must not fire a notification',
-    );
     assert.equal(await bannerInfo(pages.xi).then((b) => b.present), false, 'old banner hides while the New Tab is active');
 
     // The same tab navigates to a real web page (as happens after a search).
@@ -1070,11 +900,6 @@ try {
     assert.equal(info.overNoun, 'tabs');
     await waitFor('banner attached to the new tab', getWindowState, (ws) => ws?.bannerTabId === blank.id);
     await sleep(250);
-    assert.equal(
-      (await notifLog()).filter((entry) => entry.op === 'create' || entry.op === 'update').length,
-      0,
-      'Banner mode still fires no notification after the New Tab navigates',
-    );
 
     // Clean up: activate Xi, remove the test tab.
     await sw.evaluate(async (tabId) => {
@@ -1089,88 +914,7 @@ try {
     await waitBanner(pages.xi, (b) => b.present && b.count === '8' && b.over === '1');
   });
 
-  await step('a blank New Tab in Notification mode immediately creates/updates the desktop notification', async () => {
-    const xiTab = await tabByTitle('Xi stationery list');
-    assert.ok(xiTab);
-    const id = `tab-overflow:window:${windowId}`;
-
-    // Switching to Notification while over on a web page fires immediately.
-    await clearNotifLog();
-    await sw.evaluate(() => chrome.storage.sync.set({ mode: 'notification' }));
-    await waitFor('notification mode saved', syncSettings, (s) => s.mode === 'notification');
-    await waitFor(
-      'notification for current web page',
-      notifLog,
-      (entries) => entries.some((entry) => entry.op === 'create' && entry.id === id),
-    );
-    await waitFor(
-      'notification episode state',
-      getWindowState,
-      (ws) => ws?.mode === 'notification' && ws?.notificationId === id && ws?.notifiedSignature === '8:1',
-    );
-    await clearNotifLog();
-
-    // Opening a blank New Tab fires the notification immediately (no search needed).
-    const blank = await sw.evaluate(async () => {
-      const tab = await chrome.tabs.create({ url: 'chrome://newtab/', active: true });
-      return { id: tab.id };
-    });
-    await waitFor('blank tab counted', () => countedTabs(), (tabs) => tabs.length === 9);
-    const log = await waitFor(
-      'notification update for blank New Tab',
-      notifLog,
-      (entries) =>
-        entries.some(
-          (entry) =>
-            entry.op === 'update' &&
-            entry.id === id &&
-            entry.options.title === '9 tabs open \u2014 2 over your limit',
-        ),
-    );
-    const update = log.filter((entry) => entry.op === 'update' && entry.id === id).at(-1);
-    assert.equal(update.options.message, NOTIFICATION_BODY);
-    assert.equal(update.options.silent, true);
-    await waitFor(
-      'blank New Tab notification state',
-      getWindowState,
-      (ws) => ws?.over === true && ws?.notificationId === id && ws?.notifiedSignature === '9:2' && ws?.dismissed === false,
-    );
-    await waitFor('badge 9 with blank New Tab counted', badge, (b) => b.text === '9');
-
-    // Navigating to a web page keeps the same 9/2 notification and shows no banner.
-    await sw.evaluate((tabId) => chrome.tabs.update(tabId, { url: 'http://pi.test/' }), blank.id);
-    const piPage = await waitFor(
-      'new tab to become a web page',
-      () => context.pages().find((page) => !page.isClosed() && page.url().includes('pi.test/')) || null,
-      Boolean,
-      8000,
-    );
-    assert.equal(await bannerInfo(piPage).then((b) => b.present), false, 'Notification mode shows no banner');
-
-    // Activate Xi, close the test tab, then return to Banner mode.
-    await sw.evaluate(async (tabId) => {
-      const tab = await chrome.tabs.get(tabId);
-      await chrome.tabs.update(tabId, { active: true });
-      await chrome.windows.update(tab.windowId, { focused: true });
-    }, xiTab.id);
-    await sw.evaluate((tabId) => chrome.tabs.remove(tabId), blank.id);
-    await waitFor('back to 8 counted tabs', () => countedTabs(), (tabs) => tabs.length === 8);
-    await waitFor('notification back at 8/1', getWindowState, (ws) => ws?.notifiedSignature === '8:1' && ws?.notificationId === id);
-
-    await clearNotifLog();
-    await sw.evaluate(() => chrome.storage.sync.set({ mode: 'banner' }));
-    await waitFor('banner mode restored', syncSettings, (s) => s.mode === 'banner');
-    await waitFor(
-      'banner restored on Xi',
-      getWindowState,
-      (ws) => ws?.mode === 'banner' && ws?.over === true && ws?.bannerTabId === xiTab.id && ws?.notificationId === null,
-    );
-    await waitBanner(pages.xi, (b) => b.present && b.count === '8' && b.over === '1');
-    const clearLog = await notifLog();
-    assert.ok(clearLog.some((entry) => entry.op === 'clear' && entry.id === id), 'notification should clear on mode switch');
-  });
-
-  // ---- Phase F: closing the active/blank tab via the popup -----------------
+  // ---- Phase E: closing the active/blank tab via the popup -----------------
 
   await step('closing the current blank New Tab through the popup works and offers Undo', async () => {
     const xiTab = await tabByTitle('Xi stationery list');
