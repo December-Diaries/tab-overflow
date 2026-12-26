@@ -19,8 +19,10 @@ import {
   normalizeMode,
   normalizeTheme,
   notificationContent,
+  notificationIdForWindow,
   ordinal,
   shouldRestartEpisode,
+  windowIdFromNotificationId,
 } from '../lib/logic.js';
 import { MODES } from '../lib/constants.js';
 
@@ -186,6 +188,14 @@ test('notification copy uses the locked wording and handles singular', () => {
     button: 'Review tabs',
   });
   assert.equal(notificationContent(8, 1).title, '8 tabs open \u2014 1 over your limit');
+});
+
+test('notification ids round-trip window ids', () => {
+  assert.equal(notificationIdForWindow(42), 'tab-overflow:window:42');
+  assert.equal(windowIdFromNotificationId('tab-overflow:window:42'), 42);
+  assert.equal(windowIdFromNotificationId('tab-overflow:window:-5'), -5);
+  assert.equal(windowIdFromNotificationId('nope'), null);
+  assert.equal(windowIdFromNotificationId(null), null);
 });
 
 test('episode starts on crossing, updates while over, ends under the limit', () => {

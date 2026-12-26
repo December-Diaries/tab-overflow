@@ -28,7 +28,6 @@ async function addDir(relativeDir, extensions) {
 await addDir('lib', ['.js']);
 await addDir('content', ['.js']);
 await addDir('popup', ['.html', '.css', '.js']);
-await addDir('notification', ['.html', '.css', '.js']);
 await addDir('assets/icons', ['.png', '.svg']);
 await addDir('assets/fonts', ['.woff2']);
 

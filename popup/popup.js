@@ -78,7 +78,6 @@ let refreshTimer = null;
 let toastTimer = null;
 let toastUndoTarget = null;
 let undoBusy = false;
-const SNAPSHOT_CACHE_PREFIX = 'tabOverflowSnapshot:';
 
 // ---------------------------------------------------------------------------
 // Messaging
@@ -113,11 +112,6 @@ function applyTheme(theme) {
   const label = dark ? 'Switch to light mode' : 'Switch to dark mode';
   refs.themeToggle.setAttribute('aria-label', label);
   refs.themeToggle.title = label;
-  try {
-    window.localStorage.setItem('tabOverflowTheme', next);
-  } catch {
-    // Storage may be unavailable; the synced setting still applies.
-  }
   return next;
 }
 
@@ -127,27 +121,10 @@ async function loadInitialTheme() {
     const stored = await chrome.storage.sync.get({ [STORAGE_KEYS.THEME]: DEFAULT_THEME });
     theme = normalizeTheme(stored[STORAGE_KEYS.THEME]);
   } catch {
-    // Keep the cached theme when storage is unavailable, and still reveal the popup.
+    // Keep the default/cached document theme.
     theme = normalizeTheme(document.documentElement.dataset.theme || DEFAULT_THEME);
   }
   applyTheme(theme);
-}
-
-async function initTargetWindow() {
-  if (targetWindowId !== null) return;
-  try {
-    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    if (tab && Number.isInteger(tab.windowId)) targetWindowId = tab.windowId;
-  } catch {
-    // fall through to windows.getCurrent
-  }
-  if (targetWindowId !== null) return;
-  try {
-    const win = await chrome.windows.getCurrent();
-    if (win && win.type === 'normal') targetWindowId = win.id;
-  } catch {
-    // The worker will fall back to the last-focused normal window.
-  }
 }
 
 function scheduleRefresh() {
@@ -170,30 +147,6 @@ function normalizeSnapshot(response) {
   };
 }
 
-function cacheSnapshot(value) {
-  if (!value || !Number.isInteger(value.windowId)) return;
-  try {
-    window.localStorage.setItem(`${SNAPSHOT_CACHE_PREFIX}${value.windowId}`, JSON.stringify(value));
-  } catch {
-    // Cache is an optional speed-up; the worker snapshot still renders.
-  }
-}
-
-function readCachedSnapshot(windowId) {
-  if (!Number.isInteger(windowId)) return null;
-  try {
-    const raw = window.localStorage.getItem(`${SNAPSHOT_CACHE_PREFIX}${windowId}`);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw);
-    if (!parsed || parsed.ok !== true || parsed.windowId !== windowId || !Array.isArray(parsed.tabs)) {
-      return null;
-    }
-    return normalizeSnapshot(parsed);
-  } catch {
-    return null;
-  }
-}
-
 async function refreshSnapshot() {
   const seq = ++refreshSeq;
   const response = await sendMessage({ type: MSG.GET_SNAPSHOT, windowId: targetWindowId });
@@ -211,7 +164,6 @@ async function refreshSnapshot() {
 
   if (targetWindowId !== response.windowId) targetWindowId = response.windowId;
   snapshot = normalizeSnapshot(response);
-  cacheSnapshot(snapshot);
   render();
 }
 
@@ -764,19 +716,10 @@ function bindEvents() {
 
 async function init() {
   bindEvents();
-  // Paint immediately from cached theme/snapshot, and start the worker request
-  // in parallel so nothing blocks the popup from appearing.
+  // Start both async reads immediately; the static shell is already painted
+  // and nothing here blocks the popup from appearing.
   loadInitialTheme();
-  const targetReady = initTargetWindow();
   refreshSnapshot();
-  targetReady.then(() => {
-    if (snapshot) return;
-    const cached = readCachedSnapshot(targetWindowId);
-    if (cached) {
-      snapshot = cached;
-      render();
-    }
-  });
   // Keep relative ages ("opened 2m ago") fresh while the popup stays open.
   window.setInterval(() => {
     if (snapshot) render();
